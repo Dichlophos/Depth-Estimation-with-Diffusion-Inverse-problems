@@ -134,7 +134,7 @@ chmod +x 01_install_libtorch.sh 03_build_rust.sh 04_run_depthestim.sh
 * **Windows**: `.\depthestim_runner\target\release\depthestim_runner.exe`
 * **Linux / macOS / WSL2**: `./depthestim_runner/target/release/depthestim_runner`
 
-Бинарник можно вызывать напрямую (без скриптов-обёрток `04_run_depthestim.*`), передавая до 5 позиционных аргументов:
+Его можно вызывать напрямую, передавая до 5 позиционных аргументов:
 
 ```text
 depthestim_runner [ts_dir] [io_dir] [num_steps] [ensemble_size] [lr_latent]
