@@ -126,3 +126,56 @@ chmod +x 01_install_libtorch.sh 03_build_rust.sh 04_run_depthestim.sh
 * **Полоса загрузки модели на шаге экспорта замерла**: проверьте рост файла `.incomplete` в кэше Hugging Face (`~/.cache/huggingface/hub/models--prs-eth--marigold-depth-v1-0/blobs/`). Если размер не растёт больше 1–2 минут, нажмите `Ctrl + C` и перезапустите `02_export_marigold.py` — загрузка продолжится с прерванного места.
 * **Нехватка видеопамяти (`CUDA/HIP out of memory`)**: уменьшите разрешение экспорта (например, `216×384` или `384×512`) либо запустите режим `lr_latent = 0.0`, который снижает пиковое потребление VRAM вдвое.
 * **Запуск со своими изображениями**: сохраните в `./depthestim_io/inputs.pt` (через `TensorBundleModule` из `02_export_marigold.py`) ваши тензоры `y1`, `y2` (`[1, 3, H, W]` в `[0, 1]`), `k1`, `k2` (`[1, 3, 3]`, масштабированные под `(H, W)`) и `t_1_to_2` (`[1, 4, 4]`).
+
+## Прямой вызов итогового бинарника
+
+После сборки итоговый исполняемый файл находится по пути:
+
+* **Windows**: `.\depthestim_runner\target\release\depthestim_runner.exe`
+* **Linux / macOS / WSL2**: `./depthestim_runner/target/release/depthestim_runner`
+
+Бинарник можно вызывать напрямую (без скриптов-обёрток `04_run_depthestim.*`), передавая до 5 позиционных аргументов:
+
+```text
+depthestim_runner [ts_dir] [io_dir] [num_steps] [ensemble_size] [lr_latent]
+```
+
+| Позиция | Аргумент | По умолчанию | Назначение |
+| :--- | :--- | :--- | :--- |
+| 1 | `ts_dir` | `./marigold_ts` | Папка с экспортированными TorchScript-весами (`vae_encoder.pt`, `vae_decoder.pt`, `unet.pt`, `empty_text_embed.pt`) |
+| 2 | `io_dir` | `./depthestim_io` | Папка, откуда читается `inputs.pt` и куда сохраняется результат `pred_depth.pt` |
+| 3 | `num_steps` | `15` | Количество шагов DDIM-денойзинга |
+| 4 | `ensemble_size` | `1` | Размер ансамбля (число параллельных проходов) |
+| 5 | `lr_latent` | `0.01` | Шаг градиентной оптимизации латента `z_t` (`0.0` включает быстрый режим Scale & Shift Only без графа градиентов) |
+
+Перед запуском важно подключить динамические библиотеки LibTorch / PyTorch, пути к которым скрипт сборки сохранил в `./depthestim_runner/.libtorch_lib_path`:
+
+* **Windows (PowerShell)**:
+  ```powershell
+  $libDirs = (Get-Content .\depthestim_runner\.libtorch_lib_path -Raw).Trim()
+  $env:PATH = "$libDirs;$env:PATH"
+  $env:PYTORCH_JIT_USE_NVRTC = "0"
+
+  # Запуск с параметрами по умолчанию (./marigold_ts, ./depthestim_io, 15, 1, 0.01)
+  .\depthestim_runner\target\release\depthestim_runner.exe
+
+  # Запуск с явным указанием всех аргументов
+  .\depthestim_runner\target\release\depthestim_runner.exe .\marigold_ts .\depthestim_io 15 1 0.01
+  ```
+
+* **Linux / WSL2** *(на macOS используйте `DYLD_LIBRARY_PATH` вместо `LD_LIBRARY_PATH`)*:
+  ```bash
+  LIB_DIRS="$(cat ./depthestim_runner/.libtorch_lib_path)"
+  export LD_LIBRARY_PATH="$LIB_DIRS:${LD_LIBRARY_PATH:-}"
+  export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
+  export PYTORCH_JIT_USE_NVRTC=0
+
+  # Запуск с параметрами по умолчанию
+  ./depthestim_runner/target/release/depthestim_runner
+
+  # Запуск с явным указанием всех аргументов
+  ./depthestim_runner/target/release/depthestim_runner ./marigold_ts ./depthestim_io 15 1 0.01
+  ```
+
+Итоговая карта глубины (тензор `pred_depth` формы `[B, 1, H, W]`) сохраняется в `<io_dir>/pred_depth.pt`.
+
