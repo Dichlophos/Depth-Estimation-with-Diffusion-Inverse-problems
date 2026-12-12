@@ -121,6 +121,43 @@ chmod +x 01_install_libtorch.sh 03_build_rust.sh 04_run_depthestim.sh
    ./04_run_depthestim.sh 15 1 0.01
    ```
 
+## Запуск в Google Colab
+
+1. **Включите GPU**: в меню Colab выберите *Среда выполнения → Сменить среду выполнения → T4 GPU*.
+2. **Загрузите файлы**: поместите `depthestim.rs` и `colab_run_depthestim.py` в рабочую директорию ноутбука (`/content`).
+3. **Запустите полный цикл** — скрипт сам установит Rust (`rustup`), экспортирует веса `prs-eth/marigold-depth-v1-0` в `./marigold_ts`, соберёт `depthestim_runner` с минимальным набором крейтов (`default-features = false`, при необходимости автоматически скачав совместимый CUDA LibTorch 2.4.0+cu121 в `./libtorch_cache/libtorch`) и выполнит инференс на GPU:
+   ```python
+   # Тестовый запуск на синтетической стереопаре 384x512 (15 шагов, ансамбль 1)
+   !python colab_run_depthestim.py
+   ```
+4. **Запуск со своей стереопарой из ячейки ноутбука**:
+   ```python
+   from colab_run_depthestim import (
+       export_marigold_to_torchscript,
+       export_stereo_inputs_for_rust,
+       free_colab_vram,
+       build_and_run_rust_depthestim,
+   )
+
+   # 1. Однократный экспорт весов под разрешение ваших кадров (H, W должны быть кратны 8)
+   export_marigold_to_torchscript(export_dir="./marigold_ts", h=384, w=512, device="cuda")
+
+   # 2. Сохранение входных тензоров y1, y2 ([1, 3, H, W] в [0, 1]), k1, k2 ([1, 3, 3]) и t_1_to_2 ([1, 4, 4])
+   export_stereo_inputs_for_rust(y1, y2, k1, k2, t_1_to_2, io_dir="./depthestim_io")
+   free_colab_vram()
+
+   # 3. Сборка (при первом вызове) и инференс на GPU с возвратом тензора [1, 1, H, W]
+   pred_depth = build_and_run_rust_depthestim(
+       depthestim_rs_source="./depthestim.rs",
+       ts_dir="./marigold_ts",
+       io_dir="./depthestim_io",
+       num_steps=15,
+       ensemble_size=1,
+   )
+   print(pred_depth.shape, pred_depth.min().item(), pred_depth.max().item())
+   ```
+   *Вызов `free_colab_vram()` перед стартом Rust освобождает видеопамять Jupyter-процесса Python, чтобы дочерний `depthestim_runner` получил весь объём VRAM видеокарты.*
+
 ## Частые проблемы и решения
 
 * **Полоса загрузки модели на шаге экспорта замерла**: проверьте рост файла `.incomplete` в кэше Hugging Face (`~/.cache/huggingface/hub/models--prs-eth--marigold-depth-v1-0/blobs/`). Если размер не растёт больше 1–2 минут, нажмите `Ctrl + C` и перезапустите `02_export_marigold.py` — загрузка продолжится с прерванного места.
