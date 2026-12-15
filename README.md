@@ -125,12 +125,22 @@ chmod +x 01_install_libtorch.sh 03_build_rust.sh 04_run_depthestim.sh
 
 1. **Включите GPU**: в меню Colab выберите *Среда выполнения → Сменить среду выполнения → T4 GPU*.
 2. **Загрузите файлы**: поместите `depthestim.rs` и `colab_run_depthestim.py` в рабочую директорию ноутбука (`/content`).
-3. **Запустите полный цикл** — скрипт сам установит Rust (`rustup`), экспортирует веса `prs-eth/marigold-depth-v1-0` в `./marigold_ts`, соберёт `depthestim_runner` с минимальным набором крейтов (`default-features = false`, при необходимости автоматически скачав совместимый CUDA LibTorch 2.4.0+cu121 в `./libtorch_cache/libtorch`) и выполнит инференс на GPU:
+3. **Установите зависимости Python** *(PyTorch в Colab уже предустановлен)*:
    ```python
-   # Тестовый запуск на синтетической стереопаре 384x512 (15 шагов, ансамбль 1)
-   !python colab_run_depthestim.py
+   !pip install -q diffusers transformers accelerate
    ```
-4. **Запуск со своей стереопарой из ячейки ноутбука**:
+4. **Запустите полный цикл** — скрипт сам установит Rust (`rustup`), экспортирует веса `prs-eth/marigold-depth-v1-0` в `./marigold_ts` под указанное разрешение графа (при смене разрешения граф автоматически перекомпилируется по маркеру `marigold_ts/traced_resolution.txt`), соберёт `depthestim_runner` с минимальным набором крейтов (`default-features = false`, при необходимости автоматически скачав совместимый CUDA LibTorch 2.4.0+cu121 в `./libtorch_cache/libtorch`) и выполнит инференс на GPU:
+   ```python
+   # Тестовый запуск с разрешением графа по умолчанию (384x512, 15 шагов, ансамбль 1)
+   !python colab_run_depthestim.py
+
+   # Запуск с выбором разрешения графа (обе стороны должны быть кратны 8)
+   !python colab_run_depthestim.py --resolution 216x384
+
+   # Расширенные параметры: высота/ширина, шаги, ансамбль, принудительная перекомпиляция графа
+   !python colab_run_depthestim.py --height 432 --width 768 --num-steps 15 --ensemble-size 1 --force-export
+   ```
+5. **Запуск со своей стереопарой из ячейки ноутбука**:
    ```python
    from colab_run_depthestim import (
        export_marigold_to_torchscript,
@@ -139,8 +149,12 @@ chmod +x 01_install_libtorch.sh 03_build_rust.sh 04_run_depthestim.sh
        build_and_run_rust_depthestim,
    )
 
-   # 1. Однократный экспорт весов под разрешение ваших кадров (H, W должны быть кратны 8)
-   export_marigold_to_torchscript(export_dir="./marigold_ts", h=384, w=512, device="cuda")
+   # 1. Экспорт графа под разрешение ваших кадров (H, W должны быть кратны 8)
+   export_marigold_to_torchscript(
+       export_dir="./marigold_ts",
+       resolution="216x384",  # либо h=216, w=384
+       device="cuda",
+   )
 
    # 2. Сохранение входных тензоров y1, y2 ([1, 3, H, W] в [0, 1]), k1, k2 ([1, 3, 3]) и t_1_to_2 ([1, 4, 4])
    export_stereo_inputs_for_rust(y1, y2, k1, k2, t_1_to_2, io_dir="./depthestim_io")
@@ -157,12 +171,6 @@ chmod +x 01_install_libtorch.sh 03_build_rust.sh 04_run_depthestim.sh
    print(pred_depth.shape, pred_depth.min().item(), pred_depth.max().item())
    ```
    *Вызов `free_colab_vram()` перед стартом Rust освобождает видеопамять Jupyter-процесса Python, чтобы дочерний `depthestim_runner` получил весь объём VRAM видеокарты.*
-
-## Частые проблемы и решения
-
-* **Полоса загрузки модели на шаге экспорта замерла**: проверьте рост файла `.incomplete` в кэше Hugging Face (`~/.cache/huggingface/hub/models--prs-eth--marigold-depth-v1-0/blobs/`). Если размер не растёт больше 1–2 минут, нажмите `Ctrl + C` и перезапустите `02_export_marigold.py` — загрузка продолжится с прерванного места.
-* **Нехватка видеопамяти (`CUDA/HIP out of memory`)**: уменьшите разрешение экспорта (например, `216×384` или `384×512`) либо запустите режим `lr_latent = 0.0`, который снижает пиковое потребление VRAM вдвое.
-* **Запуск со своими изображениями**: сохраните в `./depthestim_io/inputs.pt` (через `TensorBundleModule` из `02_export_marigold.py`) ваши тензоры `y1`, `y2` (`[1, 3, H, W]` в `[0, 1]`), `k1`, `k2` (`[1, 3, 3]`, масштабированные под `(H, W)`) и `t_1_to_2` (`[1, 4, 4]`).
 
 ## Прямой вызов итогового исполняемого файла
 
