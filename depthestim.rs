@@ -1,6 +1,6 @@
 //! Оптимизированная по времени выполнения реализация алгоритма DepthEstim (Algorithm 1) на Rust (`tch` / LibTorch).
 //!
-//! Ключевые оптимизации времени выполнения:
+//! Ключевые оптимизации времени выполнения и памяти:
 //! 1. **Предвычисление проекционной геометрии (`PrecomputedWarpGeometry`)**:
 //!    Вместо обращения матрицы $K_1^{-1}$, генерации `meshgrid` и трёх батчевых матричных умножений (`bmm`)
 //!    на каждом шаге диффузии статическая часть проекции
@@ -17,9 +17,14 @@
 //!    Кодирование левого кадра `encode_rgb` и поиск масштаба выполняются один раз на весь ансамбль,
 //!    сэмплы ансамбля могут обсчитываться параллельно чанками, а в режиме `lr_latent == 0.0` (Scale & Shift Only)
 //!    автодифференцирование не проходит сквозь декодер VAE и U-Net.
+//! 6. **Поблочный градиентный чекпоинтинг декодера VAE (`vae_gradient_checkpointing`)**:
+//!    Аналог `vae.enable_gradient_checkpointing()` из `diffusers`: при наличии экспортированных подмодулей
+//!    `vae_decoder_blocks/block_XX.pt` проход `backward` через декодер VAE выполняется поблочно через VJP
+//!    с немедленным освобождением активаций каждого блока (а также с изоляцией графов `Loss/Warp/SSIM` и `U-Net`).
 
 #![allow(dead_code)]
 
+use std::path::{Path, PathBuf};
 use tch::{CModule, Device, Kind, TchError, Tensor};
 
 /// Тип параметризации диффузионной модели в `DDIMScheduler`.
@@ -371,17 +376,35 @@ pub trait MarigoldBackend {
         t: &Tensor,
         encoder_hidden_states: &Tensor,
     ) -> Result<Tensor, TchError>;
+
+    /// Число последовательных блоков декодера VAE для поблочного градиентного чекпоинтинга.
+    /// `0` означает отсутствие разбиения (используется монолитный `vae_decode`).
+    fn vae_decode_num_blocks(&self) -> usize {
+        0
+    }
+
+    /// Прямой проход через `block_idx`-й блок декодера VAE (используется при `vae_decode_num_blocks() > 0`).
+    fn vae_decode_block(&self, _block_idx: usize, _x: &Tensor) -> Result<Tensor, TchError> {
+        Err(TchError::Torch(
+            "Поблочное декодирование VAE не реализовано для данного бэкенда".to_string(),
+        ))
+    }
 }
 
 /// Бэкенд на базе экспортированных в TorchScript модулей Marigold (`CModule`).
 #[derive(Debug)]
 pub struct TorchScriptBackend {
     pub vae_encoder: CModule,
-    pub vae_decoder: CModule,
+    pub vae_decoder: Option<CModule>,
+    pub vae_decoder_blocks: Vec<CModule>,
     pub unet: CModule,
 }
 
 impl TorchScriptBackend {
+    /// Загружает TorchScript-модули Marigold.
+    /// Если рядом с `vae_decoder_path` существует каталог `vae_decoder_blocks/block_*.pt`,
+    /// автоматически загружает поблочный декодер VAE (для поблочного чекпоинтинга аналогично `diffusers`)
+    /// и не дублирует веса монолитного `vae_decoder.pt` в VRAM.
     pub fn load(
         vae_encoder_path: &str,
         vae_decoder_path: &str,
@@ -389,16 +412,56 @@ impl TorchScriptBackend {
         device: Device,
     ) -> Result<Self, TchError> {
         let mut vae_encoder = CModule::load_on_device(vae_encoder_path, device)?;
-        let mut vae_decoder = CModule::load_on_device(vae_decoder_path, device)?;
         let mut unet = CModule::load_on_device(unet_path, device)?;
-
         vae_encoder.set_eval();
-        vae_decoder.set_eval();
         unet.set_eval();
+
+        let blocks_dir = Path::new(vae_decoder_path)
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("vae_decoder_blocks");
+
+        let mut vae_decoder_blocks = Vec::new();
+        if blocks_dir.is_dir() {
+            let mut block_paths: Vec<PathBuf> = std::fs::read_dir(&blocks_dir)
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok().map(|entry| entry.path()))
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension().and_then(|s| s.to_str()) == Some("pt")
+                        && p.file_name()
+                            .and_then(|s| s.to_str())
+                            .map(|name| name.starts_with("block_"))
+                            .unwrap_or(false)
+                })
+                .collect();
+            block_paths.sort();
+
+            for path in block_paths {
+                let mut m = CModule::load_on_device(&path, device)?;
+                m.set_eval();
+                vae_decoder_blocks.push(m);
+            }
+        }
+
+        let vae_decoder = if vae_decoder_blocks.is_empty() {
+            let mut m = CModule::load_on_device(vae_decoder_path, device)?;
+            m.set_eval();
+            Some(m)
+        } else {
+            println!(
+                "[Rust DepthEstim] Загружен поблочный декодер VAE ({} блоков) из {}",
+                vae_decoder_blocks.len(),
+                blocks_dir.display()
+            );
+            None
+        };
 
         Ok(Self {
             vae_encoder,
             vae_decoder,
+            vae_decoder_blocks,
             unet,
         })
     }
@@ -410,7 +473,19 @@ impl MarigoldBackend for TorchScriptBackend {
     }
 
     fn vae_decode(&self, z_scaled: &Tensor) -> Result<Tensor, TchError> {
-        self.vae_decoder.forward_ts(&[z_scaled])
+        if !self.vae_decoder_blocks.is_empty() {
+            let mut x = z_scaled.shallow_clone();
+            for block in &self.vae_decoder_blocks {
+                x = block.forward_ts(&[&x])?;
+            }
+            Ok(x)
+        } else if let Some(ref dec) = self.vae_decoder {
+            dec.forward_ts(&[z_scaled])
+        } else {
+            Err(TchError::Torch(
+                "Не загружен ни монолитный vae_decoder, ни vae_decoder_blocks".to_string(),
+            ))
+        }
     }
 
     fn unet_forward(
@@ -421,6 +496,14 @@ impl MarigoldBackend for TorchScriptBackend {
     ) -> Result<Tensor, TchError> {
         self.unet
             .forward_ts(&[unet_input, t, encoder_hidden_states])
+    }
+
+    fn vae_decode_num_blocks(&self) -> usize {
+        self.vae_decoder_blocks.len()
+    }
+
+    fn vae_decode_block(&self, block_idx: usize, x: &Tensor) -> Result<Tensor, TchError> {
+        self.vae_decoder_blocks[block_idx].forward_ts(&[x])
     }
 }
 
@@ -435,6 +518,10 @@ pub struct DepthEstimConfig {
     /// Максимальное число сэмплов ансамбля, обрабатываемых параллельно в одном батче (по умолчанию 1;
     /// увеличение до 2..5 ускоряет ансамбль на GPU при наличии свободной VRAM).
     pub ensemble_batch_chunk: usize,
+    /// Включает поблочный градиентный чекпоинтинг декодера VAE (аналог `enable_gradient_checkpointing`
+    /// в `diffusers`): снижает пиковое потребление VRAM при `lr_latent > 0.0`, удерживая в памяти
+    /// активации только одного блока декодера за раз и изолируя графы U-Net, VAE и Loss.
+    pub vae_gradient_checkpointing: bool,
     pub device: Device,
 }
 
@@ -447,6 +534,7 @@ impl Default for DepthEstimConfig {
             lr_latent: 1e-1,
             vae_scaling_factor: 0.18215,
             ensemble_batch_chunk: 1,
+            vae_gradient_checkpointing: false,
             device: Device::cuda_if_available(),
         }
     }
@@ -464,6 +552,7 @@ pub struct DepthEstim<B: MarigoldBackend> {
     pub lr_latent: f64,
     pub vae_scaling_factor: f64,
     pub ensemble_batch_chunk: usize,
+    pub vae_gradient_checkpointing: bool,
     pub device: Device,
 }
 
@@ -512,8 +601,14 @@ impl<B: MarigoldBackend> DepthEstim<B> {
             lr_latent: config.lr_latent,
             vae_scaling_factor: config.vae_scaling_factor,
             ensemble_batch_chunk: config.ensemble_batch_chunk.max(1),
+            vae_gradient_checkpointing: config.vae_gradient_checkpointing,
             device: config.device,
         }
+    }
+
+    /// Включает или отключает поблочный градиентный чекпоинтинг декодера VAE.
+    pub fn set_vae_gradient_checkpointing(&mut self, enabled: bool) {
+        self.vae_gradient_checkpointing = enabled;
     }
 
     /// Кодирование входного RGB-изображения (в диапазоне `[-1, 1]`) через энкодер VAE.
@@ -522,16 +617,121 @@ impl<B: MarigoldBackend> DepthEstim<B> {
         Ok(mode * self.vae_scaling_factor)
     }
 
-    /// Декодирование латента глубины `z_0` в пиксельное пространство $D(z_0)$ и нормализация в `[0, 1]`.
-    pub fn decode_depth_latent(&self, z_0: &Tensor) -> Result<Tensor, TchError> {
-        let z_scaled = z_0 * (1.0 / self.vae_scaling_factor);
-        let decoded = self.backend.vae_decode(&z_scaled)?;
-
+    /// Усреднение 3 декодированных каналов и покадровая min-max нормализация в `[0, 1]`.
+    fn postprocess_decoded_depth(decoded: &Tensor) -> Tensor {
         let depth_rel = decoded.mean_dim(&[1i64][..], true, Kind::Float);
         let depth_min = depth_rel.amin(&[2i64, 3i64][..], true);
         let depth_max = depth_rel.amax(&[2i64, 3i64][..], true);
 
-        Ok((&depth_rel - &depth_min) / (&depth_max - &depth_min + 1e-6))
+        (&depth_rel - &depth_min) / (&depth_max - &depth_min + 1e-6)
+    }
+
+    /// Декодирование латента глубины `z_0` в пиксельное пространство $D(z_0)$ и нормализация в `[0, 1]`.
+    pub fn decode_depth_latent(&self, z_0: &Tensor) -> Result<Tensor, TchError> {
+        let z_scaled = z_0 * (1.0 / self.vae_scaling_factor);
+        let decoded = self.backend.vae_decode(&z_scaled)?;
+        Ok(Self::postprocess_decoded_depth(&decoded))
+    }
+
+    /// Поблочный градиентный чекпоинтинг декодера VAE (аналог `torch.utils.checkpoint` в `diffusers`):
+    ///
+    /// Если бэкенд предоставляет разбиение на $K$ блоков (`vae_decode_num_blocks() > 0`):
+    /// 1. Прямой проход под `tch::no_grad` сохраняет только граничные тензоры между блоками (без активаций слоёв).
+    /// 2. Вычисляется VJP через постобработку (`mean_dim` + min-max).
+    /// 3. В обратном порядке `i = K-1 .. 0` каждый блок перевычисляется в локальном графе, вычисляется VJP
+    ///    и сразу освобождаются как внутренние активации блока, так и его входной чекпоинт.
+    ///
+    /// Если бэкенд монолитный (`vae_decode_num_blocks() == 0`), выполняется внешний VJP через весь `decode_depth_latent`.
+    pub fn vae_decode_checkpointed_vjp(
+        &self,
+        z0_hat_detached: &Tensor,
+        grad_x0_rel: &Tensor,
+    ) -> Result<Tensor, TchError> {
+        let num_blocks = self.backend.vae_decode_num_blocks();
+        if num_blocks > 0 {
+            let inv_scale = 1.0 / self.vae_scaling_factor;
+
+            // 1. Прямой проход без градиентов с сохранением только входов каждого блока
+            let (mut checkpoints, decoded_detached) =
+                tch::no_grad(|| -> Result<(Vec<Tensor>, Tensor), TchError> {
+                    let mut ckpts = Vec::with_capacity(num_blocks);
+                    let mut cur = (z0_hat_detached * inv_scale).detach();
+                    for i in 0..num_blocks {
+                        ckpts.push(cur.shallow_clone());
+                        cur = self.backend.vae_decode_block(i, &cur)?;
+                    }
+                    Ok((ckpts, cur))
+                })?;
+
+            // 2. VJP через постобработку выхода VAE (3 канала -> 1 канал)
+            let mut grad_cur = {
+                let dec_leaf = decoded_detached.detach().set_requires_grad(true);
+                let x0_rel = Self::postprocess_decoded_depth(&dec_leaf);
+                let vjp_scalar = (&x0_rel * grad_x0_rel).sum(Kind::Float);
+                let mut grads = Tensor::run_backward(&[vjp_scalar], &[&dec_leaf], false, false);
+                grads
+                    .pop()
+                    .expect("run_backward не вернул градиент по выходу декодера VAE")
+            };
+            drop(decoded_detached);
+
+            // 3. Поблочная рематериализация от выхода ко входу
+            for i in (0..num_blocks).rev() {
+                let ckpt_in = checkpoints
+                    .pop()
+                    .expect("Несоответствие числа сохранённых чекпоинтов декодера VAE");
+                grad_cur = {
+                    let block_in = ckpt_in.detach().set_requires_grad(true);
+                    let block_out = self.backend.vae_decode_block(i, &block_in)?;
+                    let vjp_scalar = (&block_out * &grad_cur).sum(Kind::Float);
+                    let mut grads =
+                        Tensor::run_backward(&[vjp_scalar], &[&block_in], false, false);
+                    grads
+                        .pop()
+                        .expect("run_backward не вернул градиент по входу блока VAE")
+                };
+            }
+
+            Ok(tch::no_grad(|| grad_cur * inv_scale))
+        } else {
+            let z0_leaf = z0_hat_detached.detach().set_requires_grad(true);
+            let x0_rel_recomp = self.decode_depth_latent(&z0_leaf)?;
+            let vjp_scalar = (&x0_rel_recomp * grad_x0_rel).sum(Kind::Float);
+            let mut grads = Tensor::run_backward(&[vjp_scalar], &[&z0_leaf], false, false);
+            Ok(grads
+                .pop()
+                .expect("run_backward не вернул градиент по z0_hat в vae_decode_checkpointed_vjp"))
+        }
+    }
+
+    /// Изолированный VJP через U-Net + формулу Твиди:
+    /// $\frac{\partial \mathcal{L}}{\partial z_t} = \left(\frac{\partial \hat{z}_0}{\partial z_t}\right)^\top g_{\hat{z}_0}$.
+    ///
+    /// Вызывается после освобождения активаций декодера VAE, чтобы графы U-Net и VAE не пересекались в VRAM.
+    fn unet_tweedie_checkpointed_vjp(
+        &self,
+        z_t_detached: &Tensor,
+        z_y: &Tensor,
+        t: &Tensor,
+        encoder_hidden_states: &Tensor,
+        sqrt_alpha: f64,
+        sqrt_one_minus_alpha: f64,
+        grad_z0: &Tensor,
+    ) -> Result<Tensor, TchError> {
+        let z_t_leaf = z_t_detached.detach().set_requires_grad(true);
+        let (z0_hat_recomp, _eps_recomp) = self.predict_tweedie_and_score_fast(
+            &z_t_leaf,
+            z_y,
+            t,
+            encoder_hidden_states,
+            sqrt_alpha,
+            sqrt_one_minus_alpha,
+        )?;
+        let vjp_scalar = (&z0_hat_recomp * grad_z0).sum(Kind::Float);
+        let mut grads = Tensor::run_backward(&[vjp_scalar], &[&z_t_leaf], false, false);
+        Ok(grads
+            .pop()
+            .expect("run_backward не вернул градиент по z_t в unet_tweedie_checkpointed_vjp"))
     }
 
     /// Быстрое вычисление $\mathcal{L}_{\text{geo}}$ с использованием предвычисленной геометрии `PrecomputedWarpGeometry`.
@@ -709,6 +909,7 @@ impl<B: MarigoldBackend> DepthEstim<B> {
         let b_base = y1.size()[0];
         let b = b_base * batch_multiplier;
         let need_latent_grad = self.lr_latent.abs() > 0.0;
+        let use_vae_ckpt = need_latent_grad && self.vae_gradient_checkpointing;
 
         let z_y = if batch_multiplier == 1 {
             z_y_base.shallow_clone()
@@ -733,8 +934,9 @@ impl<B: MarigoldBackend> DepthEstim<B> {
         for &coeffs in &self.scheduler.step_coeffs {
             let _ = t_tensor.fill_(coeffs.t);
 
-            // Если lr_latent == 0.0 (режим Scale & Shift Only), отключаем граф градиентов через U-Net и VAE!
-            let (x0_rel, z0_hat, eps_pred) = if need_latent_grad {
+            // В режиме Scale & Shift Only (lr_latent == 0.0) или при vae_gradient_checkpointing == true
+            // первичный прямой проход U-Net и VAE выполняется без сохранения активаций (tch::no_grad).
+            let (x0_rel, z0_hat, eps_pred) = if need_latent_grad && !use_vae_ckpt {
                 z_t = z_t.detach().set_requires_grad(true);
                 let (z0_hat, eps_pred) = self.predict_tweedie_and_score_fast(
                     &z_t,
@@ -775,17 +977,70 @@ impl<B: MarigoldBackend> DepthEstim<B> {
                 }
             };
 
-            let x0_tilde = (&s_hat.softplus() * &x0_rel + t_hat.softplus()) * gs;
-            let loss_geo = self.compute_geometric_loss_fast(
-                y1,
-                y2,
-                &x0_tilde,
-                geom,
-                Some(&s_hat),
-                Some(&t_hat),
-            );
+            if use_vae_ckpt {
+                // Сегмент 1: обратный проход только через функцию потерь (Warp + SSIM + Scale/Shift)
+                let (grad_s, grad_t, grad_x0_rel) = {
+                    let x0_rel_leaf = x0_rel.detach().set_requires_grad(true);
+                    let x0_tilde = (&s_hat.softplus() * &x0_rel_leaf + t_hat.softplus()) * gs;
+                    let loss_geo = self.compute_geometric_loss_fast(
+                        y1,
+                        y2,
+                        &x0_tilde,
+                        geom,
+                        Some(&s_hat),
+                        Some(&t_hat),
+                    );
+                    let mut grads = Tensor::run_backward(
+                        &[loss_geo],
+                        &[&s_hat, &t_hat, &x0_rel_leaf],
+                        false,
+                        false,
+                    );
+                    let grad_x0_rel = grads.pop().unwrap();
+                    let grad_t = grads.pop().unwrap();
+                    let grad_s = grads.pop().unwrap();
+                    (grad_s, grad_t, grad_x0_rel)
+                };
+                drop(x0_rel);
 
-            if need_latent_grad {
+                // Сегмент 2: поблочная рематериализация декодера VAE и немедленное освобождение его активаций
+                let grad_z0 = self.vae_decode_checkpointed_vjp(&z0_hat, &grad_x0_rel)?;
+                drop(grad_x0_rel);
+
+                // Сегмент 3: обратный проход через U-Net после полного освобождения памяти VAE
+                let grad_zt = self.unet_tweedie_checkpointed_vjp(
+                    &z_t,
+                    &z_y,
+                    &t_tensor,
+                    &encoder_hidden_states,
+                    coeffs.sqrt_alpha_bar_t,
+                    coeffs.sqrt_one_minus_alpha_bar_t,
+                    &grad_z0,
+                )?;
+                drop(grad_z0);
+
+                tch::no_grad(|| {
+                    s_hat = (&s_hat - &grad_s * self.lr_params)
+                        .detach()
+                        .set_requires_grad(true);
+                    t_hat = (&t_hat - &grad_t * self.lr_params)
+                        .detach()
+                        .set_requires_grad(true);
+
+                    z_t = &z0_hat * coeffs.sqrt_alpha_bar_prev
+                        + (&eps_pred - &grad_zt * self.lr_latent)
+                            * coeffs.sqrt_one_minus_alpha_bar_prev;
+                });
+            } else if need_latent_grad {
+                let x0_tilde = (&s_hat.softplus() * &x0_rel + t_hat.softplus()) * gs;
+                let loss_geo = self.compute_geometric_loss_fast(
+                    y1,
+                    y2,
+                    &x0_tilde,
+                    geom,
+                    Some(&s_hat),
+                    Some(&t_hat),
+                );
                 let grads =
                     Tensor::run_backward(&[loss_geo], &[&s_hat, &t_hat, &z_t], false, false);
                 let (grad_s, grad_t, grad_zt) = (&grads[0], &grads[1], &grads[2]);
@@ -803,6 +1058,15 @@ impl<B: MarigoldBackend> DepthEstim<B> {
                             * coeffs.sqrt_one_minus_alpha_bar_prev;
                 });
             } else {
+                let x0_tilde = (&s_hat.softplus() * &x0_rel + t_hat.softplus()) * gs;
+                let loss_geo = self.compute_geometric_loss_fast(
+                    y1,
+                    y2,
+                    &x0_tilde,
+                    geom,
+                    Some(&s_hat),
+                    Some(&t_hat),
+                );
                 let grads = Tensor::run_backward(&[loss_geo], &[&s_hat, &t_hat], false, false);
                 let (grad_s, grad_t) = (&grads[0], &grads[1]);
 
@@ -929,7 +1193,9 @@ impl<B: MarigoldBackend> DepthEstim<B> {
 mod tests {
     use super::*;
 
-    struct DummyMarigoldBackend;
+    struct DummyMarigoldBackend {
+        use_blocks: bool,
+    }
 
     impl MarigoldBackend for DummyMarigoldBackend {
         fn vae_encode_mode(&self, rgb: &Tensor) -> Result<Tensor, TchError> {
@@ -939,9 +1205,40 @@ mod tests {
         }
 
         fn vae_decode(&self, z_scaled: &Tensor) -> Result<Tensor, TchError> {
-            let s = z_scaled.size();
-            let rgb_lat = z_scaled.narrow(1, 0, 3);
-            Ok(rgb_lat.upsample_bilinear2d(&[s[2] * 8, s[3] * 8], false, None, None))
+            let mut x = z_scaled.shallow_clone();
+            for i in 0..3 {
+                x = self.vae_decode_block(i, &x)?;
+            }
+            Ok(x)
+        }
+
+        fn vae_decode_num_blocks(&self) -> usize {
+            if self.use_blocks { 3 } else { 0 }
+        }
+
+        fn vae_decode_block(&self, block_idx: usize, x: &Tensor) -> Result<Tensor, TchError> {
+            let s = x.size();
+            match block_idx {
+                0 => Ok(x.narrow(1, 0, 3).upsample_bilinear2d(
+                    &[s[2] * 2, s[3] * 2],
+                    false,
+                    None,
+                    None,
+                )),
+                1 => Ok(x.silu().upsample_bilinear2d(
+                    &[s[2] * 2, s[3] * 2],
+                    false,
+                    None,
+                    None,
+                )),
+                2 => Ok((x * 0.9 + 0.1).upsample_bilinear2d(
+                    &[s[2] * 2, s[3] * 2],
+                    false,
+                    None,
+                    None,
+                )),
+                _ => Err(TchError::Torch("Неверный индекс блока".to_string())),
+            }
         }
 
         fn unet_forward(
@@ -981,10 +1278,70 @@ mod tests {
         let scheduler = DdimScheduler::marigold_default(device);
         let empty_text_embed = Tensor::zeros([1, 2, 16], (Kind::Float, device));
 
-        let mut model = DepthEstim::new(DummyMarigoldBackend, scheduler, empty_text_embed, config);
+        let mut model = DepthEstim::new(
+            DummyMarigoldBackend { use_blocks: false },
+            scheduler,
+            empty_text_embed,
+            config,
+        );
         let pred = model.forward(&y1, &y2, &k1, &k2, &t_1_to_2, 4, 2, None)?;
 
         assert_eq!(pred.size(), vec![b, 1, h, w]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_vae_blockwise_checkpointing_matches_standard() -> Result<(), TchError> {
+        let device = Device::Cpu;
+        let b = 1;
+        let (h, w) = (32, 32);
+
+        tch::manual_seed(12345);
+        let y1 = Tensor::rand([b, 3, h, w], (Kind::Float, device));
+        let y2 = Tensor::rand([b, 3, h, w], (Kind::Float, device));
+        let k1 = Tensor::eye(3, (Kind::Float, device))
+            .unsqueeze(0)
+            .expand([b, 3, 3], false);
+        let k2 = k1.shallow_clone();
+        let t_1_to_2 = Tensor::eye(4, (Kind::Float, device))
+            .unsqueeze(0)
+            .expand([b, 4, 4], false);
+        let empty_text_embed = Tensor::zeros([1, 2, 16], (Kind::Float, device));
+
+        tch::manual_seed(42);
+        let mut model_std = DepthEstim::new(
+            DummyMarigoldBackend { use_blocks: false },
+            DdimScheduler::marigold_default(device),
+            empty_text_embed.shallow_clone(),
+            DepthEstimConfig {
+                device,
+                vae_gradient_checkpointing: false,
+                ..Default::default()
+            },
+        );
+        let pred_std = model_std.forward(&y1, &y2, &k1, &k2, &t_1_to_2, 3, 1, Some(10.0))?;
+
+        tch::manual_seed(42);
+        let mut model_ckpt = DepthEstim::new(
+            DummyMarigoldBackend { use_blocks: true },
+            DdimScheduler::marigold_default(device),
+            empty_text_embed,
+            DepthEstimConfig {
+                device,
+                vae_gradient_checkpointing: true,
+                ..Default::default()
+            },
+        );
+        let pred_ckpt = model_ckpt.forward(&y1, &y2, &k1, &k2, &t_1_to_2, 3, 1, Some(10.0))?;
+
+        let max_diff = (&pred_std - &pred_ckpt)
+            .abs()
+            .max()
+            .double_value(&[]);
+        assert!(
+            max_diff < 1e-5,
+            "Отклонение между стандартным backward и поблочным VAE checkpointing слишком велико: {max_diff}"
+        );
         Ok(())
     }
 }

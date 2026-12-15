@@ -96,6 +96,132 @@ class VaeDecoderWrapper(nn.Module):
         return self.vae.decode(z_scaled, return_dict=False)[0]
 
 
+class ResnetNoTembWrapper(nn.Module):
+    """Обертка для ResnetBlock2D, явно передающая temb=None (как в AutoencoderKL Decoder)."""
+    def __init__(self, resnet: nn.Module):
+        super().__init__()
+        self.resnet = resnet
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.resnet(x, None)
+
+
+class SequentialModulesWrapper(nn.Module):
+    """Обертка для трассировки отдельного блока/сегмента декодера VAE."""
+    def __init__(self, modules: list[nn.Module]):
+        super().__init__()
+        self.mods = nn.ModuleList(modules)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for m in self.mods:
+            x = m(x)
+        return x
+
+
+def partition_weighted_stages(
+    atomic_stages: list[tuple[list[nn.Module], int]],
+    num_blocks: int,
+) -> list[list[nn.Module]]:
+    """
+    Оптимально (через ДП) разбивает последовательность элементарных модулей декодера VAE
+    на ровно `num_blocks` непустых смежных блоков, минимизируя максимальный вес активаций
+    одного блока (задача о разбиении маляров).
+    """
+    m = len(atomic_stages)
+    if num_blocks < 1:
+        raise ValueError(f"vae_num_blocks должно быть >= 1, получено: {num_blocks}")
+    if num_blocks > m:
+        print(f"[VAE Blocks] Запрошено {num_blocks} блоков, но в декодере {m} элементарных узлов — используем {m}.")
+        num_blocks = m
+
+    weights = [w for _, w in atomic_stages]
+    prefix = [0]
+    for w in weights:
+        prefix.append(prefix[-1] + w)
+
+    inf = float("inf")
+    dp = [[inf] * (m + 1) for _ in range(num_blocks + 1)]
+    split = [[0] * (m + 1) for _ in range(num_blocks + 1)]
+
+    for j in range(1, m + 1):
+        dp[1][j] = prefix[j]
+
+    for k in range(2, num_blocks + 1):
+        for j in range(k, m + 1):
+            best_cost = inf
+            best_p = k - 1
+            for p in range(k - 1, j):
+                cost = max(dp[k - 1][p], prefix[j] - prefix[p])
+                if cost <= best_cost:
+                    best_cost = cost
+                    best_p = p
+            dp[k][j] = best_cost
+            split[k][j] = best_p
+
+    ranges: list[tuple[int, int]] = []
+    cur_j = m
+    for k in range(num_blocks, 0, -1):
+        prev_p = split[k][cur_j] if k > 1 else 0
+        ranges.append((prev_p, cur_j))
+        cur_j = prev_p
+    ranges.reverse()
+
+    grouped: list[list[nn.Module]] = []
+    for start, end in ranges:
+        mods: list[nn.Module] = []
+        for idx in range(start, end):
+            mods.extend(atomic_stages[idx][0])
+        grouped.append(mods)
+    return grouped
+
+
+@torch.no_grad()
+def export_vae_decoder_blocks(
+    vae: nn.Module,
+    dummy_z: torch.Tensor,
+    blocks_dir: Path,
+    num_blocks: int = 8,
+) -> int:
+    """
+    Разбивает декодер AutoencoderKL на `num_blocks` последовательных TorchScript-блоков
+    (от 1 до 17 для Marigold), сбалансированных по объёму промежуточных активаций,
+    для поблочного градиентного чекпоинтинга (аналог `vae.enable_gradient_checkpointing()` в `diffusers`).
+    """
+    if blocks_dir.exists():
+        shutil.rmtree(blocks_dir)
+    blocks_dir.mkdir(parents=True, exist_ok=True)
+
+    dec = vae.decoder
+    scale = 1  # относительный масштаб разрешения: 1 -> H/8, 2 -> H/4, 4 -> H/2, 8 -> H
+    atomic_stages: list[tuple[list[nn.Module], int]] = [
+        ([vae.post_quant_conv, dec.conv_in, dec.mid_block], scale * scale * 512)
+    ]
+
+    for up_block in dec.up_blocks:
+        for resnet in up_block.resnets:
+            ch = int(getattr(resnet, "in_channels", 128)) + int(getattr(resnet, "out_channels", 128))
+            atomic_stages.append(([ResnetNoTembWrapper(resnet)], scale * scale * ch))
+        upsamplers = getattr(up_block, "upsamplers", None)
+        if upsamplers is not None:
+            for up in upsamplers:
+                scale *= 2
+                ch = int(getattr(up, "channels", 256))
+                atomic_stages.append(([up], scale * scale * ch))
+
+    atomic_stages.append(([dec.conv_norm_out, dec.conv_act, dec.conv_out], scale * scale * 128))
+
+    stages = partition_weighted_stages(atomic_stages, num_blocks=num_blocks)
+
+    cur_x = dummy_z
+    for i, mods in enumerate(stages):
+        traced = torch.jit.trace(SequentialModulesWrapper(mods), cur_x, check_trace=False)
+        traced.save(str(blocks_dir / f"block_{i:02d}.pt"))
+        cur_x = traced(cur_x)
+        del traced
+    (blocks_dir / "complete.txt").write_text(str(len(stages)), encoding="utf-8")
+    return len(stages)
+
+
 class UnetWrapper(nn.Module):
     """Обертка U-Net, принимающая позиционные тензоры `(unet_input, t, encoder_hidden_states)`."""
     def __init__(self, unet: nn.Module):
@@ -151,6 +277,7 @@ def export_marigold_to_torchscript(
     w: int = 512,
     device: str = "cuda",
     resolution: str | tuple[int, int] | None = None,
+    vae_num_blocks: int = 8,
     force_export: bool = False,
 ) -> Path:
     if resolution is not None:
@@ -164,11 +291,19 @@ def export_marigold_to_torchscript(
     embed_pt_path = out_dir / "empty_text_embed.pt"
     res_marker_path = out_dir / "traced_resolution.txt"
     target_res_tag = f"{h}x{w}"
-    required_files = ["empty_text_embed.pt", "vae_encoder.pt", "vae_decoder.pt", "unet.pt"]
+    required_files = ["empty_text_embed.pt", "vae_encoder.pt", "vae_decoder.pt", "vae_decoder_blocks/complete.txt", "unet.pt"]
 
+    blocks_complete_path = out_dir / "vae_decoder_blocks" / "complete.txt"
     cached_res = res_marker_path.read_text(encoding="utf-8").strip() if res_marker_path.exists() else None
+    cached_blocks = blocks_complete_path.read_text(encoding="utf-8").strip() if blocks_complete_path.exists() else None
+    target_blocks_tag = str(min(max(int(vae_num_blocks), 1), 17))
 
-    if not force_export and all((out_dir / f).exists() for f in required_files) and cached_res == target_res_tag:
+    if (
+        not force_export
+        and all((out_dir / f).exists() for f in required_files)
+        and cached_res == target_res_tag
+        and cached_blocks == target_blocks_tag
+    ):
         try:
             old_tensors = load_tensors_from_tch(embed_pt_path)
             if "tensor" in old_tensors:
@@ -184,7 +319,7 @@ def export_marigold_to_torchscript(
     if cached_res is not None and cached_res != target_res_tag:
         print(f"[TorchScript] Разрешение изменилось ({cached_res} -> {target_res_tag}), перекомпилируем граф...")
 
-    print(f"[1/4] Загрузка пайплайна {model_id} на {device} (разрешение графа: {target_res_tag})...")
+    print(f"[1/5] Загрузка пайплайна {model_id} на {device} (разрешение графа: {target_res_tag})...")
     pipe = MarigoldDepthPipeline.from_pretrained(model_id).to(device)
     vae = pipe.vae.eval()
     unet = pipe.unet.eval()
@@ -212,19 +347,24 @@ def export_marigold_to_torchscript(
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", FutureWarning)
 
-        print(f"[2/4] Трассировка VaeEncoder ({h}x{w})...")
+        print(f"[2/5] Трассировка VaeEncoder ({h}x{w})...")
         dummy_rgb = torch.zeros((1, 3, h, w), device=device, dtype=torch.float32)
         traced_enc = torch.jit.trace(VaeEncoderWrapper(vae), dummy_rgb, check_trace=False)
         traced_enc.save(str(out_dir / "vae_encoder.pt"))
         del traced_enc, dummy_rgb
 
-        print(f"[3/4] Трассировка VaeDecoder ({h // 8}x{w // 8} -> {h}x{w})...")
+        print(f"[3/5] Трассировка VaeDecoder ({h // 8}x{w // 8} -> {h}x{w})...")
         dummy_z = torch.zeros((1, 4, h // 8, w // 8), device=device, dtype=torch.float32)
         traced_dec = torch.jit.trace(VaeDecoderWrapper(vae), dummy_z, check_trace=False)
         traced_dec.save(str(out_dir / "vae_decoder.pt"))
-        del traced_dec, dummy_z
+        del traced_dec
 
-        print(f"[4/4] Трассировка UNet ({h // 8}x{w // 8})...")
+        print(f"[4/5] Трассировка блоков VaeDecoder (поблочный чекпоинтинг)...")
+        n_blocks = export_vae_decoder_blocks(vae, dummy_z, out_dir / "vae_decoder_blocks", num_blocks=vae_num_blocks)
+        print(f"  -> Сохранено {n_blocks} блоков декодера в {(out_dir / 'vae_decoder_blocks').resolve()}")
+        del dummy_z
+
+        print(f"[5/5] Трассировка UNet ({h // 8}x{w // 8})...")
         dummy_unet_in = torch.zeros((1, 8, h // 8, w // 8), device=device, dtype=torch.float32)
         dummy_t = torch.tensor([999], device=device, dtype=torch.int64)
         traced_unet = torch.jit.trace(
@@ -422,6 +562,14 @@ fn load_tensor_map(path: &str, device: Device) -> Result<HashMap<String, Tensor>
         .collect())
 }
 
+fn parse_bool_arg(val: &str) -> Option<bool> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 fn main() -> Result<(), TchError> {
     unsafe {
         set_tensor_expr_fuser_enabled(false);
@@ -445,14 +593,23 @@ fn main() -> Result<(), TchError> {
         .nth(4)
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
+    let lr_latent: f64 = std::env::args()
+        .nth(5)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1e-2);
+    let vae_gradient_checkpointing: bool = std::env::args()
+        .nth(6)
+        .and_then(|s| parse_bool_arg(&s))
+        .unwrap_or(false);
 
     let config = DepthEstimConfig {
         eta_ssim: 0.85,
         gamma_reg: 1e-2,
         lr_params: 1e-2,
-        lr_latent: 1e-2,
+        lr_latent,
         vae_scaling_factor: 0.18215,
         ensemble_batch_chunk: 1,
+        vae_gradient_checkpointing,
         device,
     };
 
@@ -481,10 +638,12 @@ fn main() -> Result<(), TchError> {
     let t_1_to_2 = inputs.remove("t_1_to_2").expect("Отсутствует t_1_to_2");
 
     println!(
-        "[Rust DepthEstim] Старт инференса: shape={:?}, steps={}, ensemble={}",
+        "[Rust DepthEstim] Старт инференса: shape={:?}, steps={}, ensemble={}, lr_latent={}, vae_ckpt={}",
         y1.size(),
         num_steps,
-        ensemble_size
+        ensemble_size,
+        lr_latent,
+        vae_gradient_checkpointing
     );
     let t0 = Instant::now();
 
@@ -540,6 +699,8 @@ def build_and_run_rust_depthestim(
     io_dir: str = "./depthestim_io",
     num_steps: int = 15,
     ensemble_size: int = 1,
+    lr_latent: float = 1e-2,
+    vae_gradient_checkpointing: bool = True,
 ) -> torch.Tensor:
     """
     Собирает проект с `tch = { version = "0.17", default-features = false }`
@@ -712,6 +873,8 @@ tch = { version = "0.17", default-features = false }
             str(Path(io_dir).resolve()),
             str(num_steps),
             str(ensemble_size),
+            str(lr_latent),
+            "1" if vae_gradient_checkpointing else "0",
         ],
         cwd=None,
         env=run_env,
@@ -769,6 +932,24 @@ def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Размер ансамбля (по умолчанию: 1).",
     )
     parser.add_argument(
+        "--lr-latent",
+        type=float,
+        default=1e-2,
+        help="Шаг градиентной оптимизации латента z_t (0.0 включает режим Scale & Shift Only; по умолчанию: 0.01).",
+    )
+    parser.add_argument(
+        "--vae-checkpoint",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Включить градиентный чекпоинтинг декодера VAE для экономии VRAM (по умолчанию: включено; --no-vae-checkpoint для отключения).",
+    )
+    parser.add_argument(
+        "--vae-blocks",
+        type=int,
+        default=8,
+        help="Число блоков разбиения декодера VAE для поблочного чекпоинтинга (1..17; по умолчанию: 8).",
+    )
+    parser.add_argument(
         "--force-export",
         action="store_true",
         help="Принудительно перекомпилировать TorchScript-граф, даже если файлы уже существуют.",
@@ -788,6 +969,7 @@ if __name__ == "__main__":
         h=h_demo,
         w=w_demo,
         device=device,
+        vae_num_blocks=args.vae_blocks,
         force_export=args.force_export,
     )
 
@@ -809,5 +991,7 @@ if __name__ == "__main__":
         io_dir=args.io_dir,
         num_steps=args.num_steps,
         ensemble_size=args.ensemble_size,
+        lr_latent=args.lr_latent,
+        vae_gradient_checkpointing=args.vae_checkpoint,
     )
     print("Получен тензор глубины в Python:", pred_depth_tensor.shape)
