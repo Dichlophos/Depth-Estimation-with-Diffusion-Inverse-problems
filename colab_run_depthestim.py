@@ -1,7 +1,7 @@
 """
 Ячейки 3 и 4 для Google Colab (с минимальными зависимостями `default-features = false` и защитой от SIGSEGV в proc-macro):
 - Пункт 3: Экспорт подмодулей Marigold (`vae_encoder.pt`, `vae_decoder.pt`, `unet.pt`) в TorchScript
-  и сериализация входных тензоров стереопары в нативный формат `.pt`.
+  под заданное разрешение (`--resolution HxW` или `--height H --width W`) и сериализация входных тензоров стереопары в `.pt`.
 - Пункт 4: Сборка с `tch = { version = "...", default-features = false }` (всего ~12 легких крейтов вместо ~85).
   Сначала пытается прилинковаться к системному PyTorch в Colab, а если версия PyTorch в Colab новее всех опубликованных
   на crates.io релизов `tch` (например, PyTorch 2.8/2.9/2.10), автоматически использует совместимый CUDA LibTorch 2.4.0+cu121
@@ -9,6 +9,7 @@
   (без глобального `RUSTFLAGS`, что исключает `SIGSEGV` на `zerocopy-derive`).
 """
 
+import argparse
 import gc
 import os
 import sys
@@ -28,6 +29,35 @@ warnings.filterwarnings(
     category=FutureWarning,
     module=r"torch\.jit\..*",
 )
+
+
+def parse_resolution(resolution: str | tuple[int, int]) -> tuple[int, int]:
+    """
+    Разбирает и проверяет разрешение графа вычислений `(H, W)`.
+    Принимает строку вида `"216x384"` / `"384,512"` или кортеж `(h, w)`.
+    """
+    if isinstance(resolution, tuple):
+        if len(resolution) != 2:
+            raise ValueError(f"Ожидался кортеж (height, width), получено: {resolution}")
+        h, w = int(resolution[0]), int(resolution[1])
+    elif isinstance(resolution, str):
+        cleaned = resolution.lower().strip().replace("×", "x").replace(",", "x")
+        parts = [p.strip() for p in cleaned.split("x") if p.strip()]
+        if len(parts) != 2:
+            raise ValueError(
+                f"Некорректный формат разрешения '{resolution}'. Используйте формат HxW, например: 216x384 или 384x512."
+            )
+        h, w = int(parts[0]), int(parts[1])
+    else:
+        raise TypeError(f"Неподдерживаемый тип resolution: {type(resolution).__name__}")
+
+    if h <= 0 or w <= 0:
+        raise ValueError(f"Высота и ширина должны быть положительными, получено: {h}x{w}")
+    if h % 8 != 0 or w % 8 != 0:
+        raise ValueError(
+            f"Разрешение {h}x{w} должно быть кратно 8 по обеим сторонам (требование VAE Marigold)."
+        )
+    return h, w
 
 
 def free_colab_vram() -> None:
@@ -120,14 +150,25 @@ def export_marigold_to_torchscript(
     h: int = 384,
     w: int = 512,
     device: str = "cuda",
+    resolution: str | tuple[int, int] | None = None,
+    force_export: bool = False,
 ) -> Path:
+    if resolution is not None:
+        h, w = parse_resolution(resolution)
+    else:
+        h, w = parse_resolution((h, w))
+
     out_dir = Path(export_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     embed_pt_path = out_dir / "empty_text_embed.pt"
+    res_marker_path = out_dir / "traced_resolution.txt"
+    target_res_tag = f"{h}x{w}"
     required_files = ["empty_text_embed.pt", "vae_encoder.pt", "vae_decoder.pt", "unet.pt"]
 
-    if all((out_dir / f).exists() for f in required_files):
+    cached_res = res_marker_path.read_text(encoding="utf-8").strip() if res_marker_path.exists() else None
+
+    if not force_export and all((out_dir / f).exists() for f in required_files) and cached_res == target_res_tag:
         try:
             old_tensors = load_tensors_from_tch(embed_pt_path)
             if "tensor" in old_tensors:
@@ -135,10 +176,15 @@ def export_marigold_to_torchscript(
         except Exception:
             pass
         free_colab_vram()
-        print(f"[TorchScript] Все модели уже экспортированы в {out_dir.resolve()}, пропускаем экспорт.")
+        print(
+            f"[TorchScript] Все модели уже скомпилированы под {target_res_tag} в {out_dir.resolve()}, пропускаем экспорт."
+        )
         return out_dir
 
-    print(f"[1/4] Загрузка пайплайна {model_id} на {device}...")
+    if cached_res is not None and cached_res != target_res_tag:
+        print(f"[TorchScript] Разрешение изменилось ({cached_res} -> {target_res_tag}), перекомпилируем граф...")
+
+    print(f"[1/4] Загрузка пайплайна {model_id} на {device} (разрешение графа: {target_res_tag})...")
     pipe = MarigoldDepthPipeline.from_pretrained(model_id).to(device)
     vae = pipe.vae.eval()
     unet = pipe.unet.eval()
@@ -166,19 +212,19 @@ def export_marigold_to_torchscript(
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", FutureWarning)
 
-        print("[2/4] Трассировка VaeEncoder...")
+        print(f"[2/4] Трассировка VaeEncoder ({h}x{w})...")
         dummy_rgb = torch.zeros((1, 3, h, w), device=device, dtype=torch.float32)
         traced_enc = torch.jit.trace(VaeEncoderWrapper(vae), dummy_rgb, check_trace=False)
         traced_enc.save(str(out_dir / "vae_encoder.pt"))
         del traced_enc, dummy_rgb
 
-        print("[3/4] Трассировка VaeDecoder...")
+        print(f"[3/4] Трассировка VaeDecoder ({h // 8}x{w // 8} -> {h}x{w})...")
         dummy_z = torch.zeros((1, 4, h // 8, w // 8), device=device, dtype=torch.float32)
         traced_dec = torch.jit.trace(VaeDecoderWrapper(vae), dummy_z, check_trace=False)
         traced_dec.save(str(out_dir / "vae_decoder.pt"))
         del traced_dec, dummy_z
 
-        print("[4/4] Трассировка UNet...")
+        print(f"[4/4] Трассировка UNet ({h // 8}x{w // 8})...")
         dummy_unet_in = torch.zeros((1, 8, h // 8, w // 8), device=device, dtype=torch.float32)
         dummy_t = torch.tensor([999], device=device, dtype=torch.int64)
         traced_unet = torch.jit.trace(
@@ -188,12 +234,14 @@ def export_marigold_to_torchscript(
         )
         traced_unet.save(str(out_dir / "unet.pt"))
 
+    res_marker_path.write_text(target_res_tag, encoding="utf-8")
+
     vae.to("cpu")
     unet.to("cpu")
     del pipe, vae, unet, traced_unet, dummy_unet_in, dummy_t, empty_text_embed
     free_colab_vram()
 
-    print(f"Экспорт моделей завершен: {out_dir.resolve()}")
+    print(f"Экспорт моделей под {target_res_tag} завершен: {out_dir.resolve()}")
     return out_dir
 
 
@@ -674,18 +722,73 @@ tch = { version = "0.17", default-features = false }
     return load_tensors_from_tch(Path(io_dir) / "pred_depth.pt")["pred_depth"]
 
 
+def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Экспорт TorchScript-графа Marigold, сборка и запуск Rust-версии DepthEstim в Google Colab."
+    )
+    parser.add_argument(
+        "--resolution",
+        type=str,
+        default=None,
+        help="Разрешение компиляции графа в формате HxW (например, 216x384 или 384x512). Переопределяет --height и --width.",
+    )
+    parser.add_argument(
+        "--height",
+        type=int,
+        default=384,
+        help="Высота входного кадра для трассировки графа, кратная 8 (по умолчанию: 384).",
+    )
+    parser.add_argument(
+        "--width",
+        type=int,
+        default=512,
+        help="Ширина входного кадра для трассировки графа, кратная 8 (по умолчанию: 512).",
+    )
+    parser.add_argument(
+        "--ts-dir",
+        type=str,
+        default="./marigold_ts",
+        help="Каталог для сохранения TorchScript-моделей (по умолчанию: ./marigold_ts).",
+    )
+    parser.add_argument(
+        "--io-dir",
+        type=str,
+        default="./depthestim_io",
+        help="Каталог для inputs.pt и pred_depth.pt (по умолчанию: ./depthestim_io).",
+    )
+    parser.add_argument(
+        "--num-steps",
+        type=int,
+        default=15,
+        help="Количество шагов DDIM-денойзинга (по умолчанию: 15).",
+    )
+    parser.add_argument(
+        "--ensemble-size",
+        type=int,
+        default=1,
+        help="Размер ансамбля (по умолчанию: 1).",
+    )
+    parser.add_argument(
+        "--force-export",
+        action="store_true",
+        help="Принудительно перекомпилировать TorchScript-граф, даже если файлы уже существуют.",
+    )
+    return parser.parse_args(argv)
+
+
 if __name__ == "__main__":
+    args = parse_cli_args()
+    h_demo, w_demo = parse_resolution(args.resolution if args.resolution is not None else (args.height, args.width))
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    h_demo, w_demo = 384, 512
-
-    # Шаг 3: Экспорт моделей Marigold
+    # Шаг 3: Экспорт моделей Marigold под выбранное разрешение графа
     export_marigold_to_torchscript(
         model_id="prs-eth/marigold-depth-v1-0",
-        export_dir="./marigold_ts",
+        export_dir=args.ts_dir,
         h=h_demo,
         w=w_demo,
         device=device,
+        force_export=args.force_export,
     )
 
     y1_demo = torch.rand((1, 3, h_demo, w_demo), device="cpu")
@@ -695,16 +798,16 @@ if __name__ == "__main__":
     t_demo = torch.eye(4, device="cpu").unsqueeze(0)
     t_demo[:, 0, 3] = -0.05
 
-    export_stereo_inputs_for_rust(y1_demo, y2_demo, k1_demo, k2_demo, t_demo, io_dir="./depthestim_io")
+    export_stereo_inputs_for_rust(y1_demo, y2_demo, k1_demo, k2_demo, t_demo, io_dir=args.io_dir)
     del y1_demo, y2_demo, k1_demo, k2_demo, t_demo
     free_colab_vram()
 
     # Шаг 4: Сборка и запуск Rust-реализации DepthEstim
     pred_depth_tensor = build_and_run_rust_depthestim(
         depthestim_rs_source="./depthestim.rs",
-        ts_dir="./marigold_ts",
-        io_dir="./depthestim_io",
-        num_steps=15,
-        ensemble_size=1,
+        ts_dir=args.ts_dir,
+        io_dir=args.io_dir,
+        num_steps=args.num_steps,
+        ensemble_size=args.ensemble_size,
     )
     print("Получен тензор глубины в Python:", pred_depth_tensor.shape)
